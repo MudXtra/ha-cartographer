@@ -887,13 +887,122 @@ public sealed class IngestionPipelineTests : IDisposable
         Assert.DoesNotContain("84.00789", rig.Log.Text, StringComparison.Ordinal);
     }
 
+    // ---- arrival notifications ---------------------------------------------------------------------------------
+
+    // A drive from 2.2 km north down to Hearth Haven: two fast fixes start it, the trip stops inside the zone at t+180.
+    private static readonly (double Lat, double Lon, double SpeedMph)[] DrivePath =
+    [
+        (HomeLat + 0.02, HomeLon, 0),
+        (HomeLat + 0.0161, HomeLon, 30),
+        (HomeLat + 0.0122, HomeLon, 30),
+        (HomeLat + 0.0083, HomeLon, 30),
+        (HomeLat + 0.0044, HomeLon, 30),
+        (HomeLat + 0.0006, HomeLon, 30),
+        (HomeLat, HomeLon, 0),
+    ];
+
+    // Feeds the drive the way the websocket delivers it: the clock moves to each fix's own time before its state
+    // arrives (a fix newer than the clock would be clamped to it, collapsing the whole drive into one instant).
+    private static async Task FeedDriveAsync(Rig rig)
+    {
+        for (var i = 0; i < DrivePath.Length; i++)
+        {
+            if (i > 0)
+            {
+                rig.Time.Advance(TimeSpan.FromSeconds(30));
+            }
+
+            await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30 * i), DrivePath[i].Lat, DrivePath[i].Lon, speedMph: DrivePath[i].SpeedMph));
+        }
+    }
+
+    [Fact]
+    public async Task An_arrival_sends_one_notification_and_never_a_second_while_the_member_stays()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);   // the clock now stands at the stop's own instant, t+180
+
+        Assert.Empty(gateway.Notifications);   // the shortcut waits for the stop to be 45 s old
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        // The only call Home Assistant ever gets is persistent_notification/create, with the arrival's stable identity.
+        var notification = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", notification.Id);
+        Assert.Equal("HA Cartographer: Arrival", notification.Title);
+        Assert.Equal("King arrived at Hearth Haven.", notification.Message);
+        Assert.Equal(0, gateway.ConfigCalls);
+
+        // Staying put: neither a later tick nor a later fix repeats the notice.
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(270), HomeLat, HomeLon, speedMph: 0));
+        Assert.Single(gateway.Notifications);
+    }
+
+    [Fact]
+    public async Task Demo_sends_no_arrival_notifications()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(new RealmOptions { DemoMode = true }, gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        Assert.Empty(gateway.Notifications);
+    }
+
+    [Fact]
+    public async Task A_replayed_trip_sends_no_arrival_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var fixes = DrivePath
+            .Select((p, i) => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(30 * i), p.Lat, p.Lon))
+            .ToList();
+        fixes.Add(new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(240), HomeLat, HomeLon));
+        rig.Queries.Fixes.AddRange(fixes);   // the whole drive ended at home before this process started
+
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays it
+
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        rig.Pipeline.Tick();
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(300), HomeLat, HomeLon, speedMph: 0));
+
+        Assert.Empty(gateway.Notifications);   // an arrival learned from stored fixes is history, not an event
+    }
+
+    [Fact]
+    public async Task An_arrival_notification_that_fails_does_not_break_ingestion_and_is_logged_without_names_or_positions()
+    {
+        var gateway = new FakeHaGateway { NotifyFailure = new IOException("Home Assistant refused") };
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);
+        var versionBefore = rig.State.Version;
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        Assert.True(rig.State.Version > versionBefore);   // the snapshot still published
+        Assert.NotEmpty(rig.Writer.Fixes);                 // and the fixes still queued
+        var line = Assert.Single(rig.Log.Messages(LogLevel.Warning));
+        Assert.Contains($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Hearth Haven", rig.Log.Text, StringComparison.Ordinal);   // the names it carries are not logged
+    }
+
     // ---- rig and builders -----------------------------------------------------------------------------------------
 
     private static ConnectionState HomeAssistantState(Rig rig) => rig.State.Current.Connections.Single(c => c.Name == ConnectionNames.HomeAssistant).State;
 
     private static ConnectionState Life360State(Rig rig) => rig.State.Current.Connections.Single(c => c.Name == ConnectionNames.Life360Trackers).State;
 
-    private Rig NewRig(RealmOptions? options = null)
+    private Rig NewRig(RealmOptions? options = null, FakeHaGateway? gateway = null)
     {
         options ??= OptionsBinding.Defaults;
         var time = new ManualTimeProvider(Start);
@@ -903,10 +1012,10 @@ public sealed class IngestionPipelineTests : IDisposable
         var queries = new FakeQueries();
         var log = new RecordingLogger<IngestionPipeline>();
         var hydrator = new RealmStateHydrator(queries);
-        var pipeline = new IngestionPipeline(options, state, notifier, writer, queries, time, log, hydrator);
+        var pipeline = new IngestionPipeline(options, state, notifier, writer, queries, time, log, hydrator, null, null, gateway);
         _disposables.Add(pipeline);
         _disposables.Add(notifier);
-        return new Rig(pipeline, state, notifier, writer, queries, time, log, hydrator);
+        return new Rig(pipeline, state, notifier, writer, queries, time, log, hydrator, gateway);
     }
 
     private static StatsTrip StoredTrip(DateTimeOffset start, DateTimeOffset end) =>
@@ -957,7 +1066,8 @@ public sealed class IngestionPipelineTests : IDisposable
         FakeQueries Queries,
         ManualTimeProvider Time,
         RecordingLogger<IngestionPipeline> Log,
-        RealmStateHydrator Hydrator)
+        RealmStateHydrator Hydrator,
+        FakeHaGateway? Gateway = null)
     {
         public Task DiscoverAsync(params ResolvedMember[] members) => DiscoverWithAsync(null, null, members);
 

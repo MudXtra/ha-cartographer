@@ -11,4 +11,5 @@ internal sealed record MachineSnapshot(
     int TripTrackCount,
     OpenTrip? Held,
     OpenTrip? Coarse,
-    int CoarseTrackCount);
+    int CoarseTrackCount,
+    DateTimeOffset? AnnouncedStop);

@@ -631,6 +631,102 @@ public class TripDetectorTests
         Assert.True(detector.IsDriving(At(leg.StopT + 179)));
     }
 
+    // ---- the arrival shortcut as an announcement ---------------------------------------------------------
+
+    [Fact]
+    public void A_stop_of_45_s_inside_a_zone_is_announced_once_and_never_repeats_while_the_member_stays()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [home] };
+        var arrivals = new List<Arrival>();
+        foreach (var fix in leg.Fixes)
+        {
+            arrivals.AddRange(detector.Process(fix).Arrivals);
+        }
+
+        // The stop fix moved the trip to Settling, but it is its own first instant: nothing announced yet.
+        Assert.Empty(arrivals);
+        Assert.Equal(TripState.Settling, detector.State);
+
+        // The fix 45 s after the stop: the shortcut matches and announces the arrival once.
+        var step = detector.Process(Fix(leg.StopT + 45, leg.StopNorth, mps: 0));
+        Assert.Equal(new Arrival("home", At(leg.StopT)), Assert.Single(step.Arrivals));
+
+        // Staying put: neither further fixes nor ticks repeat it.
+        Assert.Empty(detector.Process(Fix(leg.StopT + 90, leg.StopNorth, mps: 0)).Arrivals);
+        Assert.Empty(detector.Tick(At(leg.StopT + 120)).Arrivals);
+        Assert.Empty(detector.Process(Fix(leg.StopT + 135, leg.StopNorth, mps: 0)).Arrivals);
+    }
+
+    [Fact]
+    public void A_tick_announces_the_arrival_the_fixes_did_not_reach()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [home] };
+        foreach (var fix in leg.Fixes)
+        {
+            detector.Process(fix);
+        }
+
+        Assert.Empty(detector.Tick(At(leg.StopT + 30)).Arrivals);   // the stop is only 30 s old
+        Assert.Equal(new Arrival("home", At(leg.StopT)), Assert.Single(detector.Tick(At(leg.StopT + 45)).Arrivals));
+    }
+
+    [Fact]
+    public void Resuming_driving_and_stopping_again_announces_a_second_arrival()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var work = new RawPlace("work", "Cobblestone Court", Lat(leg.StopNorth + 240), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [home, work] };
+        foreach (var fix in leg.Fixes)
+        {
+            detector.Process(fix);
+        }
+
+        Assert.Equal(new Arrival("home", At(leg.StopT)), Assert.Single(detector.Process(Fix(leg.StopT + 45, leg.StopNorth, mps: 0)).Arrivals));
+
+        // Driving resumes 90 s into the stop (shorter than the 180 s merge), and the trip stops again 240 m on.
+        Assert.Empty(detector.Process(Fix(leg.StopT + 90, leg.StopNorth + 120, mps: 20)).Arrivals);
+        Assert.Equal(TripState.Driving, detector.State);
+        detector.Process(Fix(leg.StopT + 150, leg.StopNorth + 240, mps: 20));
+        detector.Process(Fix(leg.StopT + 210, leg.StopNorth + 240, mps: 0));
+
+        // The new stop is announced when it turns 45 s old: a distinct arrival, not the first one again.
+        Assert.Equal(new Arrival("work", At(leg.StopT + 210)), Assert.Single(detector.Process(Fix(leg.StopT + 255, leg.StopNorth + 240, mps: 0)).Arrivals));
+    }
+
+    [Fact]
+    public void A_stop_outside_every_zone_is_never_announced()
+    {
+        var leg = DriveAndStop(0, 29);
+        var elsewhere = new RawPlace("work", "Cobblestone Court", Lat(leg.StopNorth + 5000), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [elsewhere] };
+        var arrivals = new List<Arrival>();
+        foreach (var fix in leg.Fixes)
+        {
+            arrivals.AddRange(detector.Process(fix).Arrivals);
+        }
+
+        arrivals.AddRange(detector.Process(Fix(leg.StopT + 45, leg.StopNorth, mps: 0)).Arrivals);
+        arrivals.AddRange(detector.Tick(At(leg.StopT + 180)).Arrivals);   // the trip closes at the stop: still no arrival
+
+        Assert.Empty(arrivals);
+    }
+
+    [Fact]
+    public void A_replay_announces_the_arrivals_of_the_stops_it_replays()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var step = Replay(leg.Fixes, leg.StopT + 60, new TripDetector { Zones = [home] });
+
+        // The detector announces; whether to notify for a replayed stop is the caller's decision (the pipeline never does).
+        Assert.Equal(new Arrival("home", At(leg.StopT)), Assert.Single(step.Arrivals));
+    }
+
     // ---- T7 flag lag -----------------------------------------------------------------------------------------
 
     [Fact]

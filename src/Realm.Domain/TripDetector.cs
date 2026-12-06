@@ -2,7 +2,8 @@ namespace Realm.Domain;
 
 /// <summary>
 /// The trip detector of one member (02 section 5): the track filters and source priority, then the
-/// Idle, Driving, Settling state machine, with speeding episodes and top speed computed when a trip closes.
+/// Idle, Driving, Settling state machine, with speeding episodes and top speed computed when a trip closes, and
+/// the arrival shortcut of 5.3 announced once per stop (<see cref="Arrival"/>, on every step).
 /// One deterministic function of the fixes: live ingestion calls <see cref="Process"/> and <see cref="Tick"/>,
 /// and backfill and cold-start replay call <see cref="Replay"/>, which is only a loop over the same two. Time
 /// comes from the fixes and from the instants passed in, never from a clock. Not thread-safe.
@@ -10,7 +11,8 @@ namespace Realm.Domain;
 /// <remarks>
 /// Phone use is not computed here (it needs the phone signals): apply <see cref="PhoneUseDetector"/> to a closed trip.
 /// A trip that ends because no fix arrived for 600 s is held back until it can no longer merge with the next
-/// trip (02 post-pass M2), so it is emitted up to 900 s after its end.
+/// trip (02 post-pass M2), so it is emitted up to 900 s after its end. A replay announces the arrivals of the stops
+/// it replays; whether to notify for them is the caller's decision (the pipeline never notifies for replayed fixes).
 /// </remarks>
 public sealed class TripDetector
 {
@@ -46,6 +48,7 @@ public sealed class TripDetector
     private readonly List<OpenTrip> _pending = [];
     private TripState _state = TripState.Idle;
     private TrackEntry? _stop;
+    private DateTimeOffset? _announcedStop;
     private (double Lat, double Lon)? _anchor;
     private OpenTrip? _trip;
     private OpenTrip? _held;
@@ -143,9 +146,22 @@ public sealed class TripDetector
 
         _pending.Clear();
 
-        if (_state == TripState.Settling && _stop is { } stop && (now - stop.Ts).TotalSeconds >= _trips.StopMergeS)
+        if (_state == TripState.Settling && _stop is { } stop)
         {
-            CloseAtStop(stop, step);
+            // The arrival shortcut announces itself once per stop, and before the merge close can end the trip
+            // without it: the stop's own time and place, never a fused position from another source. A later fix
+            // or tick for the same stop never repeats it; a new stop (driving resumed, or a later trip) is a new
+            // arrival, because the identity of an arrival is its stop.
+            if (MatchedArrivalPlace(now) is { } placeId && _announcedStop != stop.Ts)
+            {
+                _announcedStop = stop.Ts;
+                step.Arrivals.Add(new Arrival(placeId, stop.Ts));
+            }
+
+            if ((now - stop.Ts).TotalSeconds >= _trips.StopMergeS)
+            {
+                CloseAtStop(stop, step);
+            }
         }
 
         if (_state == TripState.Driving && _lastAnyTs is { } last && (now - last).TotalSeconds >= _trips.NoFixEndS)
@@ -166,17 +182,24 @@ public sealed class TripDetector
         }
     }
 
-    private bool ArrivalShortcut(DateTimeOffset now)
+    private bool ArrivalShortcut(DateTimeOffset now) => MatchedArrivalPlace(now) is not null;
+
+    // The place the arrival shortcut matches on: null unless the stop is old enough, the newest track fix still
+    // stands still, and that fix resolves to a drawn place.
+    private string? MatchedArrivalPlace(DateTimeOffset now)
     {
         if (_stop is not { } stop || _recent.Count == 0)
         {
-            return false;
+            return null;
         }
 
         var latest = _recent[^1];
-        return (now - stop.Ts).TotalSeconds >= _trips.ArrivalAnnounceS
-            && latest.VEff < _trips.StopSpeedMps
-            && PlaceResolver.Resolve(latest.Lat, latest.Lon, latest.Fix.AccuracyM, Zones, []).PlaceId is not null;
+        if ((now - stop.Ts).TotalSeconds < _trips.ArrivalAnnounceS || latest.VEff >= _trips.StopSpeedMps)
+        {
+            return null;
+        }
+
+        return PlaceResolver.Resolve(latest.Lat, latest.Lon, latest.Fix.AccuracyM, Zones, []).PlaceId;
     }
 
     // ---- track construction (02 sections 5.1 and 5.2) -----------------------------------------------------------
@@ -741,12 +764,14 @@ public sealed class TripDetector
         _trip?.Track.Count ?? 0,
         _held,
         _coarse,
-        _coarse?.Track.Count ?? 0);
+        _coarse?.Track.Count ?? 0,
+        _announcedStop);
 
     private void Restore(MachineSnapshot s)
     {
         _state = s.State;
         _stop = s.Stop;
+        _announcedStop = s.AnnouncedStop;
         _ring.Clear();
         _ring.AddRange(s.Ring);
         _run.Clear();

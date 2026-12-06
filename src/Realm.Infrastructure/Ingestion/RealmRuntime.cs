@@ -44,6 +44,13 @@ internal sealed class MemberRuntime
     /// <summary>Life360's <c>at_loc_since</c> of the tracker, used only for a visit that was already running when the add-on started.</summary>
     public DateTimeOffset? AtLocSinceUtc { get; set; }
 
+    /// <summary>
+    /// The newest fix time the member's detector was fed by a live state change (a snapshot echo and the hydration
+    /// replay never move it). An arrival is notified only when the stop it belongs to was watched live: an arrival
+    /// learned from a snapshot or a replay is history, not an event the add-on saw happen.
+    /// </summary>
+    public DateTimeOffset? LastLiveFixUtc { get; set; }
+
     /// <summary>The kind of the current run ("drive", "place:{id}" or "out") and when it began (02 section 4.6, simplified).</summary>
     public string? RunKey { get; set; }
 
