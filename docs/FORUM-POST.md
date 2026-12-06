@@ -30,6 +30,7 @@ Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that giv
 - Home Assistant **OS or Supervised** (add-ons).
 - An **amd64** machine (Intel/AMD). No ARM / Raspberry Pi build yet.
 - People tracked by the **companion app** and/or the **Life360 integration**. Other GPS `device_tracker`s (cars, tags) work as Trackers.
+- Phones show up only when they can already reach your Home Assistant (at home, or through whatever remote access you use). The add-on does not add its own remote connection.
 
 ## Install
 
