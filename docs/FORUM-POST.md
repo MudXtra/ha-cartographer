@@ -9,7 +9,7 @@ The text posted to the Home Assistant community forum, **Share your Projects!** 
 ```markdown
 # HA Cartographer — a Life360-style family map inside Home Assistant (testers wanted)
 
-Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that gives you a Life360-style family map, location history and weekly driving reports, all inside Home Assistant and all stored on your own box. It's at **0.3.3 (experimental)** and I'm looking for a handful of testers before calling it stable.
+Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that gives you a Life360-style family map, location history and weekly driving reports, all inside Home Assistant and all stored on your own box. It's at **0.3.4 (experimental)** and I'm looking for a handful of testers before calling it stable.
 
 ![Family map](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-map.png)
 
@@ -20,6 +20,7 @@ Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that giv
 - **Driving report**: speeding, phone use, top speed, drives and miles per driver; last month / 3 / 6 / 12 months or a custom range; print to PDF.
 - **Your zones**: places are your Home Assistant zones, and **+ Add place** creates new ones.
 - **Who's on the map**: every person and GPS tracker from Home Assistant and Life360; drag each into People, Trackers or Not tracked, rename it, recolour it, change its icon.
+- **Copy address**: on a person's detail, **Copy address** puts the full address on the clipboard. If the browser refuses the copy, the address stays on screen to select.
 - **Private**: no cloud and no account. Positions stay in the add-on's own database (100–400 days, your choice).
 
 ![History](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-history-day.png) ![Driving report](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-driving.png) ![Who's on the map](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-settings-roster.png)
