@@ -28,9 +28,11 @@ namespace Realm.Infrastructure.Ingestion;
 /// times of the last 24 hours and a replay of the last 30 minutes through its detector.
 /// </para>
 /// <para>
-/// Arrivals the detectors announce (02 section 5.3) become persistent notifications here, after the snapshot is published and never inside the lock:
-/// <c>persistent_notification/create</c> through the gateway, one per actual arrival, never in Demo, never for a fix that arrived as a snapshot echo or a
-/// hydration replay, and never awaited (a notification must not delay the stream; a failed one is logged by id, without the names or positions it carries).
+/// Arrivals and departures the detectors announce (02 section 5.3) become persistent notifications here, after the snapshot is published and never inside the
+/// lock: <c>persistent_notification/create</c> through the gateway, one per arrival ("<see cref="ArrivalTitle"/>") and one per departure
+/// ("<see cref="LeaveTitle"/>"), never in Demo, never for an event whose own instant was learned from a snapshot echo or a hydration replay (the member's
+/// live-fed fix times are the provenance), and never a second time for an event already notified (a retraction cannot make a dismissed notice reappear).
+/// A failed send is logged by error type alone — the member id the notification carries is sensitive and is never logged.
 /// </para>
 /// <para>
 /// All state is guarded by one lock, held for a few microseconds per item and never across I/O; <see cref="ProcessAsync"/> is what the consumer loop calls and
@@ -42,6 +44,7 @@ public sealed class IngestionPipeline : BackgroundService
     private const int QueueCapacity = 4096;
     private const string ZonePrefix = "zone.";
     private const string ArrivalTitle = "HA Cartographer: Arrival";
+    private const string LeaveTitle = "HA Cartographer: Left";
 
     private static readonly TimeSpan FixHistory = TimeSpan.FromHours(24);
     private static readonly TimeSpan CensoredRunMaxAge = TimeSpan.FromDays(7);
@@ -226,6 +229,7 @@ public sealed class IngestionPipeline : BackgroundService
     {
         Publication publication;
         List<(string MemberId, DetectedTrip Trip)> closed;
+        List<(string Id, string Title, string Message)> notifications;
         lock (_gate)
         {
             var now = _time.GetUtcNow();
@@ -235,7 +239,7 @@ public sealed class IngestionPipeline : BackgroundService
                 {
                     var step = detector.Tick(now);
                     CollectClosed(member, step);
-                    CollectArrivals(member, step);
+                    CollectAlerts(member, step);
                 }
 
                 PruneAndMeasureHeartbeat(member, now);
@@ -244,11 +248,15 @@ public sealed class IngestionPipeline : BackgroundService
             _dirty = true;
             publication = PublishLocked(now);
             closed = TakeClosed();
+
+            // Taken under the same lock that collected them: a take outside it could race another take (from a
+            // concurrent ProcessAsync or Tick) and lose or double-send the notifications it read.
+            notifications = TakeNotifications();
         }
 
         Announce(publication);
         RaiseClosed(closed);
-        NotifyArrivals(TakeNotifications());
+        NotifyArrivals(notifications);
     }
 
     /// <summary>
@@ -507,10 +515,10 @@ public sealed class IngestionPipeline : BackgroundService
                     var step = runtime.Detector!.Replay(data.ReplayFixes, now);
                     CollectClosed(runtime, step);
 
-                    // The replay announces the arrivals of the stops it replays; the live-fix check in CollectArrivals
-                    // refuses to notify for them (the add-on watched none of them happen) and the detector never
-                    // announces those stops again.
-                    CollectArrivals(runtime, step);
+                    // The replay announces the arrivals and departures of the stops and trips it replays; the
+                    // live-provenance check in CollectAlerts refuses to notify for them (the add-on watched none of
+                    // them happen) and the detector never announces those stops again.
+                    CollectAlerts(runtime, step);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -649,13 +657,14 @@ public sealed class IngestionPipeline : BackgroundService
             CollectClosed(member, step);
 
             // A snapshot's fixes are echoes of states Home Assistant restored, not moments the add-on watched: only
-            // a live state change moves the mark an arrival's stop is checked against (the hydration replay never does).
+            // a live state change records the provenance an alert's own instant is checked against (the hydration
+            // replay never does).
             if (!first)
             {
-                member.LastLiveFixUtc = fix.Ts;
+                member.NoteLiveFix(fix.Ts);
             }
 
-            CollectArrivals(member, step);
+            CollectAlerts(member, step);
         }
 
         _dirty = true;
@@ -794,13 +803,15 @@ public sealed class IngestionPipeline : BackgroundService
         return closed;
     }
 
-    // The notifications the arrivals of one step earned, built under the lock and sent after it is released. Demo
-    // never notifies and a pipeline without a gateway has nothing to notify through. An arrival is notified only
-    // when the stop it belongs to was fed to the detector by a live state change: an arrival learned from a
-    // snapshot echo or a hydration replay is history, not an event the add-on saw happen. A stop a later fix
-    // proved to be a spike was taken back by the detector; its arrival is not notified either. A stop whose place
-    // has no name (a zone that vanished between the fix and this step) is skipped, not guessed at.
-    private void CollectArrivals(MemberRuntime member, TripStep step)
+    // The notifications the arrivals and departures of one step earned, built under the lock and sent after it is
+    // released. Demo never notifies and a pipeline without a gateway has nothing to notify through. An event is
+    // notified only when its own instant (the arrival's stop, the departure's trip start) was fed to the detector
+    // by a live state change: an event learned from a snapshot echo or a hydration replay is history, not an event
+    // the add-on saw happen, and a later live fix never makes an older historical stop notify. An event already
+    // notified is never notified again, even when a later retraction takes the announcement back (the notification
+    // id is the event's identity, and a dismissed notice must not reappear). An event whose place has no name (a
+    // zone that vanished between the fix and this step) is skipped, not guessed at.
+    private void CollectAlerts(MemberRuntime member, TripStep step)
     {
         if (_gateway is null || _options.DemoMode)
         {
@@ -809,7 +820,7 @@ public sealed class IngestionPipeline : BackgroundService
 
         foreach (var arrival in step.Arrivals)
         {
-            if (member.LastLiveFixUtc is not { } live || live < arrival.StopUtc)
+            if (!member.LiveFedFixUtc.Contains(arrival.StopUtc))
             {
                 continue;
             }
@@ -819,15 +830,50 @@ public sealed class IngestionPipeline : BackgroundService
                 continue;
             }
 
+            if (member.WasArrivalNotified(arrival.StopUtc))
+            {
+                continue;
+            }
+
             if (PlaceNameOf(arrival.PlaceId) is not { } place)
             {
                 continue;
             }
 
+            member.NoteArrivalNotified(arrival.StopUtc);
             _pendingNotifications.Add((
                 RosterRules.ArrivalNotificationIdOf(member.Plan.Id, arrival.StopUtc),
                 ArrivalTitle,
                 $"{member.Plan.DisplayName} arrived at {place}."));
+        }
+
+        foreach (var departure in step.Departures)
+        {
+            if (!member.LiveFedFixUtc.Contains(departure.StartUtc))
+            {
+                continue;
+            }
+
+            if (step.Retracted.Any(f => f.Ts == departure.StartUtc))
+            {
+                continue;
+            }
+
+            if (member.WasDepartureNotified(departure.StartUtc))
+            {
+                continue;
+            }
+
+            if (PlaceNameOf(departure.PlaceId) is not { } place)
+            {
+                continue;
+            }
+
+            member.NoteDepartureNotified(departure.StartUtc);
+            _pendingNotifications.Add((
+                RosterRules.LeaveNotificationIdOf(member.Plan.Id, departure.StartUtc),
+                LeaveTitle,
+                $"{member.Plan.DisplayName} left {place}."));
         }
     }
 
@@ -1045,8 +1091,8 @@ public sealed class IngestionPipeline : BackgroundService
     }
 
     // Sends the taken notifications through the gateway (persistent_notification/create). The calls are not awaited:
-    // a notification must never delay the stream, and a failed one is logged by id alone — the names and positions
-    // it carries are not logged.
+    // a notification must never delay the stream. The notification id carries the member id, which is sensitive, so
+    // a failure is logged by error type alone — never by id, name or position.
     private void NotifyArrivals(IReadOnlyList<(string Id, string Title, string Message)> notifications)
     {
         if (notifications.Count == 0 || _gateway is not { } gateway)
@@ -1063,7 +1109,7 @@ public sealed class IngestionPipeline : BackgroundService
             }
             catch (Exception ex)
             {
-                LogNotificationFailure(id, ex);
+                LogNotificationFailure(ex);
                 continue;
             }
 
@@ -1071,7 +1117,7 @@ public sealed class IngestionPipeline : BackgroundService
             {
                 if (notify.Exception is { } failure)
                 {
-                    LogNotificationFailure(id, failure);
+                    LogNotificationFailure(failure);
                 }
             }
             else
@@ -1079,10 +1125,10 @@ public sealed class IngestionPipeline : BackgroundService
                 notify.ContinueWith(
                     static (task, state) =>
                     {
-                        var (pipeline, notificationId) = ((IngestionPipeline, string))state!;
-                        pipeline.LogNotificationFailure(notificationId, task.Exception!);
+                        var pipeline = (IngestionPipeline)state!;
+                        pipeline.LogNotificationFailure(task.Exception!);
                     },
-                    (this, id),
+                    this,
                     CancellationToken.None,
                     TaskContinuationOptions.OnlyOnFaulted,
                     TaskScheduler.Default);
@@ -1090,10 +1136,9 @@ public sealed class IngestionPipeline : BackgroundService
         }
     }
 
-    private void LogNotificationFailure(string notificationId, Exception error) =>
+    private void LogNotificationFailure(Exception error) =>
         _logger.LogWarning(
-            "The persistent notification {NotificationId} could not be created ({ErrorType})",
-            notificationId,
+            "A persistent notification could not be created ({ErrorType})",
             (error as AggregateException)?.GetBaseException().GetType().Name ?? error.GetType().Name);
 
     // ---- the Home Assistant connection entry -------------------------------------------------------------------

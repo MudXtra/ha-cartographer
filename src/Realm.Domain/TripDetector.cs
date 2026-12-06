@@ -2,8 +2,9 @@ namespace Realm.Domain;
 
 /// <summary>
 /// The trip detector of one member (02 section 5): the track filters and source priority, then the
-/// Idle, Driving, Settling state machine, with speeding episodes and top speed computed when a trip closes, and
-/// the arrival shortcut of 5.3 announced once per stop (<see cref="Arrival"/>, on every step).
+/// Idle, Driving, Settling state machine, with speeding episodes and top speed computed when a trip closes,
+/// the arrival shortcut of 5.3 announced once per stop (<see cref="Arrival"/>, on every step), and the
+/// departure of a drive that starts at a named place (<see cref="Departure"/>, once per trip start).
 /// One deterministic function of the fixes: live ingestion calls <see cref="Process"/> and <see cref="Tick"/>,
 /// and backfill and cold-start replay call <see cref="Replay"/>, which is only a loop over the same two. Time
 /// comes from the fixes and from the instants passed in, never from a clock. Not thread-safe.
@@ -11,8 +12,9 @@ namespace Realm.Domain;
 /// <remarks>
 /// Phone use is not computed here (it needs the phone signals): apply <see cref="PhoneUseDetector"/> to a closed trip.
 /// A trip that ends because no fix arrived for 600 s is held back until it can no longer merge with the next
-/// trip (02 post-pass M2), so it is emitted up to 900 s after its end. A replay announces the arrivals of the stops
-/// it replays; whether to notify for them is the caller's decision (the pipeline never notifies for replayed fixes).
+/// trip (02 post-pass M2), so it is emitted up to 900 s after its end. A replay announces the arrivals and the
+/// departures of the stops and trips it replays; whether to notify for them is the caller's decision (the pipeline
+/// never notifies for replayed fixes).
 /// </remarks>
 public sealed class TripDetector
 {
@@ -185,7 +187,8 @@ public sealed class TripDetector
     private bool ArrivalShortcut(DateTimeOffset now) => MatchedArrivalPlace(now) is not null;
 
     // The place the arrival shortcut matches on: null unless the stop is old enough, the newest track fix still
-    // stands still, and that fix resolves to a drawn place.
+    // stands still, and that fix resolves to a drawn place. The speed test keeps the shortcut's original predicate
+    // exactly (latest.VEff < StopSpeedMps must hold): an unknown speed counts as standing still, never as moving.
     private string? MatchedArrivalPlace(DateTimeOffset now)
     {
         if (_stop is not { } stop || _recent.Count == 0)
@@ -194,7 +197,8 @@ public sealed class TripDetector
         }
 
         var latest = _recent[^1];
-        if ((now - stop.Ts).TotalSeconds < _trips.ArrivalAnnounceS || latest.VEff >= _trips.StopSpeedMps)
+        if ((now - stop.Ts).TotalSeconds < _trips.ArrivalAnnounceS
+            || !(latest.VEff < _trips.StopSpeedMps))
         {
             return null;
         }
@@ -297,7 +301,7 @@ public sealed class TripDetector
             _recent.RemoveAt(0);
         }
 
-        Push(entry);
+        Push(entry, step);
 
         // Only a fix that entered the track silences the sources below its own.
         if (rank < FeedingRanks && (_lastByRank[rank] is not { } own || fix.Ts > own))
@@ -368,13 +372,13 @@ public sealed class TripDetector
 
     // ---- the state machine (02 section 5.3) ---------------------------------------------------------------------
 
-    private void Push(TrackEntry e)
+    private void Push(TrackEntry e, StepAccumulator step)
     {
         _undo = Snapshot();
         switch (_state)
         {
             case TripState.Idle:
-                PushIdle(e);
+                PushIdle(e, step);
                 break;
             case TripState.Driving:
                 PushDriving(e);
@@ -385,7 +389,7 @@ public sealed class TripDetector
         }
     }
 
-    private void PushIdle(TrackEntry e)
+    private void PushIdle(TrackEntry e, StepAccumulator step)
     {
         if (e.Reanchored)
         {
@@ -414,7 +418,7 @@ public sealed class TripDetector
                 && _anchor is { } home
                 && Geo.DistanceM(e.Lat, e.Lon, home.Lat, home.Lon) >= _trips.StartMinDisplacementM)
             {
-                StartTrip(_run[0], e);
+                StartTrip(_run[0], e, step);
                 return;
             }
         }
@@ -430,7 +434,7 @@ public sealed class TripDetector
             && flagAnchor is { } center
             && Geo.DistanceM(e.Lat, e.Lon, center.Lat, center.Lon) >= _trips.FlagAssistDisplacementM)
         {
-            StartTrip(_run.Count > 0 ? _run[0] : e, e);
+            StartTrip(_run.Count > 0 ? _run[0] : e, e, step);
             return;
         }
 
@@ -506,8 +510,11 @@ public sealed class TripDetector
     }
 
     // Starts a dense trip, back-dated to the departure fix: the last idle fix before the first fast fix that
-    // lies within 60 m of the home base and at most 240 s before it.
-    private void StartTrip(TrackEntry reference, TrackEntry current)
+    // lies within 60 m of the home base and at most 240 s before it. A drive that starts at a named place is
+    // announced once as the member's departure from it (the trip's start is the event's identity, so a member
+    // who stays away never earns a second notice for the same drive); a drive that starts outside every drawn
+    // place produces no departure.
+    private void StartTrip(TrackEntry reference, TrackEntry current, StepAccumulator step)
     {
         var anchor = _run.Count > 0 ? _anchor : AnchorOf();
         TrackEntry? departure = null;
@@ -535,6 +542,11 @@ public sealed class TripDetector
         }
 
         var trip = new OpenTrip(track, AddressesSince(track[0].Ts), TripQuality.Dense, TripEndedBy.Stop);
+        if (PlaceResolver.Resolve(track[0].Lat, track[0].Lon, track[0].Fix.AccuracyM, Zones, []).PlaceId is { } startPlace)
+        {
+            step.Departures.Add(new Departure(startPlace, track[0].Ts));
+        }
+
         if (_held is { } held)
         {
             // The held trip either merges into this one or can no longer merge with anything: it is emitted at the next call.

@@ -991,9 +991,130 @@ public sealed class IngestionPipelineTests : IDisposable
 
         Assert.True(rig.State.Version > versionBefore);   // the snapshot still published
         Assert.NotEmpty(rig.Writer.Fixes);                 // and the fixes still queued
+
+        // The notification id carries the member id, which is sensitive: the failure names the error type alone.
         var line = Assert.Single(rig.Log.Messages(LogLevel.Warning));
-        Assert.Contains($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", line, StringComparison.Ordinal);
+        Assert.Contains("A persistent notification could not be created (IOException)", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("king", line, StringComparison.Ordinal);
         Assert.DoesNotContain("Hearth Haven", rig.Log.Text, StringComparison.Ordinal);   // the names it carries are not logged
+    }
+
+    [Fact]
+    public async Task Demo_sends_no_leave_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(new RealmOptions { DemoMode = true }, gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start, HomeLat, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30), HomeLat + 1_000 / MetresPerDegree, HomeLon, speedMph: 30));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(60), HomeLat + 2_000 / MetresPerDegree, HomeLon, speedMph: 30));   // a drive starts at home
+
+        Assert.Empty(gateway.Notifications);   // Demo never notifies, for leaving or for arriving
+    }
+
+    // A drive from home to Cobblestone Court (t+90), one more fix 10 m on (t+120), then a spike fix 2 km further
+    // (t+150) that proves the stop fix was an outlier, and a fix at the new spot (t+180) that makes the stop
+    // standing again. The zones name every stop the path makes, so every alert the detector announces is sendable.
+    private static readonly (double NorthM, double SpeedMph)[] StopAndSpikePath =
+    [
+        (0, 0), (1_000, 30), (2_000, 30), (2_000, 0), (2_010, 0), (4_000, 0), (4_000, 0),
+    ];
+
+    [Fact]
+    public async Task A_leave_and_an_arrival_are_their_own_notifications_and_a_retracted_stop_never_sends_its_arrival_twice()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var work = new RawPlace("work", "Cobblestone Court", HomeLat + 2_000 / MetresPerDegree, HomeLon, 100, false);
+        var mid = new RawPlace("mid", "Rowan Yard", HomeLat + 4_000 / MetresPerDegree, HomeLon, 100, false);
+        await rig.DiscoverWithAsync([Home, work, mid], null, Plans.Member("king", life360: Plans.KingTracker));
+
+        // The drive off from home (fixes at t+0 to t+120): leaving home is announced once, with its own title and id.
+        for (var i = 0; i < 5; i++)
+        {
+            if (i > 0)
+            {
+                rig.Time.Advance(TimeSpan.FromSeconds(30));
+            }
+
+            await rig.FeedAsync(Life360(
+                Plans.KingTracker, Start.AddSeconds(30 * i), HomeLat + StopAndSpikePath[i].NorthM / MetresPerDegree, HomeLon,
+                speedMph: StopAndSpikePath[i].SpeedMph));
+        }
+
+        var leave = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_leave_king_{Start.ToUnixTimeSeconds()}", leave.Id);
+        Assert.Equal("HA Cartographer: Left", leave.Title);
+        Assert.Equal("King left Hearth Haven.", leave.Message);
+
+        // The stop at Cobblestone Court turns 45 s old (t+135): the arrival is announced and sent, with its own title and id.
+        rig.Time.Advance(TimeSpan.FromSeconds(15));
+        rig.Pipeline.Tick();
+        var arrival = Assert.Single(gateway.Notifications, n => n.Title == "HA Cartographer: Arrival");
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(90).ToUnixTimeSeconds()}", arrival.Id);
+        Assert.Equal("King arrived at Cobblestone Court.", arrival.Message);
+
+        // The spike fix (t+150) retracts the stop fix and the detector takes the announcement back; the fix at the
+        // new spot (t+180) makes the same stop standing again and the stop is announced once more. The arrival was
+        // already delivered: its id is the arrival's identity, so it is not sent a second time (a dismissed notice
+        // must not reappear), whatever the detector's own memory does with the retraction.
+        rig.Time.Advance(TimeSpan.FromSeconds(15));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(150), HomeLat + 4_000 / MetresPerDegree, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(180), HomeLat + 4_000 / MetresPerDegree, HomeLon, speedMph: 0));
+
+        Assert.Equal(2, gateway.Notifications.Count);   // the leave and the arrival, nothing re-sent
+    }
+
+    [Fact]
+    public async Task A_stop_learned_from_the_database_never_notifies_when_a_later_live_fix_completes_it()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var fixes = DrivePath
+            .Select((p, i) => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(30 * i), p.Lat, p.Lon, SpeedMps: p.SpeedMph * FixParser.MphToMps))
+            .ToList();
+        rig.Queries.Fixes.AddRange(fixes);   // the drive ended at home at t+180; the add-on starts 10 s later and watched none of it happen
+
+        rig.Time.Advance(TimeSpan.FromSeconds(190));
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays it: the stop is 10 s old, not announced yet
+
+        // A live fix at t+200 (before the stop turns 45 s old), then the tick at t+226 announces the stop. The stop's
+        // own instant was learned from the database, so the newer live fix does not make it notify (the old
+        // newest-live-fix-vs-stop-time comparison would have sent it).
+        rig.Time.Advance(TimeSpan.FromSeconds(10));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(200), HomeLat, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(26));
+        rig.Pipeline.Tick();
+
+        Assert.Empty(gateway.Notifications);   // provenance is the stop's own fix, not any later live fix
+    }
+
+    [Fact]
+    public async Task Concurrent_ticks_take_a_pending_notification_exactly_once()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);                       // the drive ends at home at t+180
+        rig.Time.Advance(TimeSpan.FromSeconds(45));      // the arrival is due: a tick now collects and sends it
+
+        var go = new ManualResetEventSlim(false);
+        var ticks = new[]
+        {
+            Task.Run(() => { go.Wait(); rig.Pipeline.Tick(); }),
+            Task.Run(() => { go.Wait(); rig.Pipeline.Tick(); }),
+        };
+        go.Set();
+        await Task.WhenAll(ticks);
+
+        // Both ticks ran against the same pipeline. The notifications are taken under the same lock that collected
+        // them, so exactly one tick can take (and send) what the first collection produced; a take outside the lock
+        // could read the same pending list twice and send the same notification twice.
+        var notification = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", notification.Id);
     }
 
     // ---- rig and builders -----------------------------------------------------------------------------------------

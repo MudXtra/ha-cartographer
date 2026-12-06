@@ -13,5 +13,7 @@ internal sealed class StepAccumulator
 
     public List<Arrival> Arrivals { get; } = [];
 
-    public TripStep ToStep() => new(Decisions, Retracted, Closed, Discarded, Arrivals);
+    public List<Departure> Departures { get; } = [];
+
+    public TripStep ToStep() => new(Decisions, Retracted, Closed, Discarded, Arrivals, Departures);
 }
