@@ -513,7 +513,9 @@ public sealed class TripDetector
     // lies within 60 m of the home base and at most 240 s before it. A drive that starts at a named place is
     // announced once as the member's departure from it (the trip's start is the event's identity, so a member
     // who stays away never earns a second notice for the same drive); a drive that starts outside every drawn
-    // place produces no departure.
+    // place produces no departure. The announced departure carries the instant of the fix that triggered the start:
+    // the back-dated start names the place the drive began at, while the trigger says when the start was observed,
+    // so a caller can tell a live departure from one completed by a snapshot echo or a replay.
     private void StartTrip(TrackEntry reference, TrackEntry current, StepAccumulator step)
     {
         var anchor = _run.Count > 0 ? _anchor : AnchorOf();
@@ -544,7 +546,7 @@ public sealed class TripDetector
         var trip = new OpenTrip(track, AddressesSince(track[0].Ts), TripQuality.Dense, TripEndedBy.Stop);
         if (PlaceResolver.Resolve(track[0].Lat, track[0].Lon, track[0].Fix.AccuracyM, Zones, []).PlaceId is { } startPlace)
         {
-            step.Departures.Add(new Departure(startPlace, track[0].Ts));
+            step.Departures.Add(new Departure(startPlace, track[0].Ts, current.Ts));
         }
 
         if (_held is { } held)

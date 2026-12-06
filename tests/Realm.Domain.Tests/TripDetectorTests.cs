@@ -764,8 +764,9 @@ public class TripDetectorTests
         }
 
         // The trip starts on the second fast fix and is back-dated to the departure fix at home: the departure is
-        // that start, announced once; the stop, the later fixes and the closing tick never repeat it.
-        Assert.Equal(new Departure("home", At(0)), Assert.Single(departures));
+        // that start, announced once; the stop, the later fixes and the closing tick never repeat it. The trigger is
+        // the fast fix at t+18 (the one whose processing completed the start); the start itself is back-dated to t+0.
+        Assert.Equal(new Departure("home", At(0), At(18)), Assert.Single(departures));
         Assert.Empty(detector.Tick(At(leg.StopT + 180)).Departures);   // the trip closes at the stop: still one departure
     }
 
@@ -791,8 +792,9 @@ public class TripDetectorTests
         var home = new RawPlace("home", "Hearth Haven", Lat(0), Lon(0), 100, false);
         var step = Replay(leg.Fixes, leg.StopT + 60, new TripDetector { Zones = [home] });
 
-        // The detector announces; whether to notify for a replayed trip is the caller's decision (the pipeline never does).
-        Assert.Equal(new Departure("home", At(0)), Assert.Single(step.Departures));
+        // The detector announces; whether to notify for a replayed trip is the caller's decision (the pipeline never
+        // does). The trigger is the fast fix that completed the start; the start itself is back-dated to t+0.
+        Assert.Equal(new Departure("home", At(0), At(18)), Assert.Single(step.Departures));
     }
 
     [Fact]
@@ -808,7 +810,7 @@ public class TripDetectorTests
             departures.AddRange(detector.Process(fix).Departures);
         }
 
-        Assert.Equal(new Departure("home", At(0)), Assert.Single(departures));
+        Assert.Equal(new Departure("home", At(0), At(18)), Assert.Single(departures));
 
         // The trip closes at its stop; driving off from there starts a new trip: a new departure from the place the
         // member left (the drive's start is the event's identity, so this is not a repeat of the first one).
@@ -818,7 +820,7 @@ public class TripDetectorTests
             departures.AddRange(detector.Process(fix).Departures);
         }
 
-        Assert.Equal(new Departure("work", At(first.StopT)), Assert.Single(departures.Skip(1)));
+        Assert.Equal(new Departure("work", At(first.StopT), At(first.StopT + 192)), Assert.Single(departures.Skip(1)));
     }
 
     // ---- T7 flag lag -----------------------------------------------------------------------------------------

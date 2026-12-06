@@ -805,8 +805,11 @@ public sealed class IngestionPipeline : BackgroundService
 
     // The notifications the arrivals and departures of one step earned, built under the lock and sent after it is
     // released. Demo never notifies and a pipeline without a gateway has nothing to notify through. An event is
-    // notified only when its own instant (the arrival's stop, the departure's trip start) was fed to the detector
-    // by a live state change: an event learned from a snapshot echo or a hydration replay is history, not an event
+    // notified only when the fix it happened at was fed to the detector by a live state change: for an arrival that
+    // fix is the stop itself; for a departure it is the fix whose processing started the trip (TriggerUtc), because
+    // the back-dated StartUtc only identifies where the drive began — it can be a snapshot or replay anchor even
+    // when the drive itself starts live, and gating on it would silently suppress a real live departure from a
+    // named place. An event learned from a snapshot echo or a hydration replay is history, not an event
     // the add-on saw happen, and a later live fix never makes an older historical stop notify. An event already
     // notified is never notified again, even when a later retraction takes the announcement back (the notification
     // id is the event's identity, and a dismissed notice must not reappear). An event whose place has no name (a
@@ -849,7 +852,7 @@ public sealed class IngestionPipeline : BackgroundService
 
         foreach (var departure in step.Departures)
         {
-            if (!member.LiveFedFixUtc.Contains(departure.StartUtc))
+            if (!member.LiveFedFixUtc.Contains(departure.TriggerUtc))
             {
                 continue;
             }

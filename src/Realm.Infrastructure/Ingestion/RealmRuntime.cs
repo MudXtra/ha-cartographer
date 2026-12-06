@@ -47,8 +47,10 @@ internal sealed class MemberRuntime
     private static readonly TimeSpan AlertHistory = TimeSpan.FromHours(24);
 
     // The fix times the detector was fed by a live state change (a snapshot echo and the hydration replay never
-    // join): the provenance an alert is checked against. An event's own instant must be in it, so a stop or a trip
-    // start learned from history never notifies, whatever later live fixes prove.
+    // join): the provenance an alert is checked against. An arrival is checked against its stop's own instant and a
+    // departure against the fix that triggered the trip's start (not its back-dated StartUtc), so an event the
+    // add-on never watched — a stop learned from history, or a start completed only by an echo or a replay —
+    // never notifies, whatever later live fixes prove.
     private readonly HashSet<DateTimeOffset> _liveFedFixUtc = [];
     private readonly HashSet<DateTimeOffset> _notifiedArrivals = [];
     private readonly HashSet<DateTimeOffset> _notifiedDepartures = [];
