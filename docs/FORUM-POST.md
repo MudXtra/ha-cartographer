@@ -9,7 +9,7 @@ The text posted to the Home Assistant community forum, **Share your Projects!** 
 ```markdown
 # HA Cartographer — a Life360-style family map inside Home Assistant (testers wanted)
 
-Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that gives you a Life360-style family map, location history and weekly driving reports, all inside Home Assistant and all stored on your own box. It's at **0.3.4 (experimental)** and I'm looking for a handful of testers before calling it stable.
+Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that gives you a Life360-style family map, location history and weekly driving reports, all inside Home Assistant and all stored on your own box. It's at **0.3.5 (experimental)** and I'm looking for a handful of testers before calling it stable.
 
 ![Family map](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-map.png)
 
@@ -19,11 +19,14 @@ Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that giv
 - **Location History**: per person (and per tracker) a day timeline of every stop and drive, the trail on the map, a 7-day view, print to PDF.
 - **Driving report**: speeding, phone use, top speed, drives and miles per driver; last month / 3 / 6 / 12 months or a custom range; print to PDF.
 - **Your zones**: places are your Home Assistant zones, and **+ Add place** creates new ones.
+- **Zone notices**: when someone arrives and stops at a named zone or starts a drive from one, look in Home Assistant's notification list. These are for trips the add-on sees live, so old history and Demo mode won't send any.
 - **Who's on the map**: every person and GPS tracker from Home Assistant and Life360; drag each into People, Trackers or Not tracked, rename it, recolour it, change its icon.
 - **Copy address**: on a person's detail, **Copy address** puts the full address on the clipboard. If the browser refuses the copy, the address stays on screen to select.
 - **Private**: no cloud and no account. Positions stay in the add-on's own database (100–400 days, your choice).
 
 ![History](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-history-day.png) ![Driving report](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-driving.png) ![Who's on the map](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-settings-roster.png)
+
+![Example arrival and departure notices with the demo family](https://raw.githubusercontent.com/MudXtra/ha-cartographer/main/assets/screenshots/forum-zone-notices.png)
 
 ## Requirements
 
@@ -44,6 +47,7 @@ Hi all! I've been building **HA Cartographer**, a Home Assistant add-on that giv
 
 - Does everyone you expect show up on first start (people, Life360 members, car trackers)?
 - Is **History** right for a normal day: the stops, the drives and the place names?
+- On a live setup, do you get one notice in Home Assistant when someone arrives at a named zone and another when they drive away?
 - Do the **Driving** numbers look sane compared with Life360 (if you use it)?
 - Phone vs desktop: anything cut off, hard to tap or confusing?
 - Anything in your Home Assistant logs from the add-on?
