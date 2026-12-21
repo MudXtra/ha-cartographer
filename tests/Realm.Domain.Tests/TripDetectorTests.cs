@@ -660,6 +660,39 @@ public class TripDetectorTests
     }
 
     [Fact]
+    public void A_moving_fix_at_the_arrival_threshold_does_not_announce_the_stop()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [home] };
+        foreach (var fix in leg.Fixes)
+        {
+            detector.Process(fix);
+        }
+
+        var step = detector.Process(Fix(leg.StopT + 45, leg.StopNorth + 150, mps: 20));
+        Assert.True(Assert.Single(step.Decisions).InTrack);
+        Assert.Equal(TripState.Driving, detector.State);
+        Assert.Empty(step.Arrivals);
+    }
+
+    [Fact]
+    public void A_fix_after_the_merge_window_preserves_the_closed_stop_and_its_arrival()
+    {
+        var leg = DriveAndStop(0, 29);
+        var home = new RawPlace("home", "Hearth Haven", Lat(leg.StopNorth), Lon(0), 100, false);
+        var detector = new TripDetector { Zones = [home] };
+        foreach (var fix in leg.Fixes)
+        {
+            detector.Process(fix);
+        }
+
+        var step = detector.Process(Fix(leg.StopT + 180, leg.StopNorth + 150, mps: 20));
+        Assert.Equal(At(leg.StopT), Assert.Single(step.Closed).EndUtc);
+        Assert.Equal(new Arrival("home", At(leg.StopT)), Assert.Single(step.Arrivals));
+    }
+
+    [Fact]
     public void A_tick_announces_the_arrival_the_fixes_did_not_reach()
     {
         var leg = DriveAndStop(0, 29);

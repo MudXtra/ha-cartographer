@@ -118,10 +118,14 @@ public sealed class TripDetector
 
     private void ProcessInto(RawFix fix, StepAccumulator step)
     {
-        AdvanceTo(fix.Ts, step);
+        AdvanceTo(fix.Ts, step, hasIncomingFix: true);
         NoteAddress(fix);
         var decision = Consider(fix, step);
         step.Decisions.Add(decision);
+        if (_state == TripState.Settling && _stop is { } stop)
+        {
+            AnnounceArrival(stop, step);
+        }
 
         // "No fix at all" counts the fixes that enter the track and the ones a better source outranked, not the ones
         // rejected as inaccurate, as spikes or as out of order: a phone spraying useless fixes does not keep a trip open.
@@ -133,7 +137,7 @@ public sealed class TripDetector
 
     // ---- time -------------------------------------------------------------------------------------------------
 
-    private void AdvanceTo(DateTimeOffset t, StepAccumulator step)
+    private void AdvanceTo(DateTimeOffset t, StepAccumulator step, bool hasIncomingFix = false)
     {
         if (t > _clock)
         {
@@ -150,17 +154,15 @@ public sealed class TripDetector
 
         if (_state == TripState.Settling && _stop is { } stop)
         {
-            // The arrival shortcut announces itself once per stop, and before the merge close can end the trip
-            // without it: the stop's own time and place, never a fused position from another source. A later fix
-            // or tick for the same stop never repeats it; a new stop (driving resumed, or a later trip) is a new
-            // arrival, because the identity of an arrival is its stop.
-            if (MatchedArrivalPlace(now) is { } placeId && _announcedStop != stop.Ts)
+            var closesAtStop = (now - stop.Ts).TotalSeconds >= _trips.StopMergeS;
+            // A tick can announce immediately, as can a timed close before processing the next fix.
+            // Otherwise let the new fix update (or retract) the track before judging the ongoing stop.
+            if (!hasIncomingFix || closesAtStop)
             {
-                _announcedStop = stop.Ts;
-                step.Arrivals.Add(new Arrival(placeId, stop.Ts));
+                AnnounceArrival(stop, step);
             }
 
-            if ((now - stop.Ts).TotalSeconds >= _trips.StopMergeS)
+            if (closesAtStop)
             {
                 CloseAtStop(stop, step);
             }
@@ -181,6 +183,16 @@ public sealed class TripDetector
         {
             _coarse = null;
             Emit(coarse, step);
+        }
+    }
+
+    private void AnnounceArrival(TrackEntry stop, StepAccumulator step)
+    {
+        // The stop's own time identifies the arrival; the newest track fix supplies its place.
+        if (_announcedStop != stop.Ts && MatchedArrivalPlace(_clock) is { } placeId)
+        {
+            _announcedStop = stop.Ts;
+            step.Arrivals.Add(new Arrival(placeId, stop.Ts));
         }
     }
 

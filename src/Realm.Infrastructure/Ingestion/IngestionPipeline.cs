@@ -652,18 +652,16 @@ public sealed class IngestionPipeline : BackgroundService
             {
                 var memberId = member.Plan.Id;
                 _writes.Add(writer => writer.EnqueueFix(memberId, decision.Fix, decision.InTrack, decision.Reason));
+
+                // A snapshot is an echo, and a rejected fix is not part of the track. Neither can establish live
+                // provenance for a stop or trip start, even if it shares the timestamp of a replayed fix.
+                if (!first && decision.InTrack)
+                {
+                    member.NoteLiveFix(decision.Fix.Ts);
+                }
             }
 
             CollectClosed(member, step);
-
-            // A snapshot's fixes are echoes of states Home Assistant restored, not moments the add-on watched: only
-            // a live state change records the provenance an alert's own instant is checked against (the hydration
-            // replay never does).
-            if (!first)
-            {
-                member.NoteLiveFix(fix.Ts);
-            }
-
             CollectAlerts(member, step);
         }
 
@@ -1105,44 +1103,22 @@ public sealed class IngestionPipeline : BackgroundService
 
         foreach (var (id, title, message) in notifications)
         {
-            Task notify;
-            try
-            {
-                notify = gateway.NotifyAsync(id, title, message, CancellationToken.None);
-            }
-            catch (Exception ex)
-            {
-                LogNotificationFailure(ex);
-                continue;
-            }
-
-            if (notify.IsCompleted)
-            {
-                if (notify.Exception is { } failure)
-                {
-                    LogNotificationFailure(failure);
-                }
-            }
-            else
-            {
-                notify.ContinueWith(
-                    static (task, state) =>
-                    {
-                        var pipeline = (IngestionPipeline)state!;
-                        pipeline.LogNotificationFailure(task.Exception!);
-                    },
-                    this,
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted,
-                    TaskScheduler.Default);
-            }
+            _ = NotifyArrivalAsync(gateway, id, title, message);
         }
     }
 
-    private void LogNotificationFailure(Exception error) =>
-        _logger.LogWarning(
-            "A persistent notification could not be created ({ErrorType})",
-            (error as AggregateException)?.GetBaseException().GetType().Name ?? error.GetType().Name);
+    private async Task NotifyArrivalAsync(IHaGateway gateway, string id, string title, string message)
+    {
+        try
+        {
+            await gateway.NotifyAsync(id, title, message, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            // The caller never cancels this request; a canceled task is also a failed delivery (e.g. a final timeout).
+            _logger.LogWarning("A persistent notification could not be created ({ErrorType})", error.GetType().Name);
+        }
+    }
 
     // ---- the Home Assistant connection entry -------------------------------------------------------------------
 

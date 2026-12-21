@@ -977,10 +977,17 @@ public sealed class IngestionPipelineTests : IDisposable
         Assert.Empty(gateway.Notifications);   // an arrival learned from stored fixes is history, not an event
     }
 
-    [Fact]
-    public async Task An_arrival_notification_that_fails_does_not_break_ingestion_and_is_logged_without_names_or_positions()
+    [Theory]
+    [InlineData(false, nameof(IOException))]
+    [InlineData(true, nameof(TaskCanceledException))]
+    public async Task An_arrival_notification_that_fails_does_not_break_ingestion_and_is_logged_without_names_or_positions(bool canceled, string errorType)
     {
-        var gateway = new FakeHaGateway { NotifyFailure = new IOException("Home Assistant refused") };
+        var gateway = new FakeHaGateway
+        {
+            NotifyResult = canceled
+                ? Task.FromCanceled(new CancellationToken(canceled: true))
+                : Task.FromException(new IOException("Home Assistant refused")),
+        };
         var rig = NewRig(gateway: gateway);
         await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
         await FeedDriveAsync(rig);
@@ -994,7 +1001,7 @@ public sealed class IngestionPipelineTests : IDisposable
 
         // The notification id carries the member id, which is sensitive: the failure names the error type alone.
         var line = Assert.Single(rig.Log.Messages(LogLevel.Warning));
-        Assert.Contains("A persistent notification could not be created (IOException)", line, StringComparison.Ordinal);
+        Assert.Equal($"A persistent notification could not be created ({errorType})", line);
         Assert.DoesNotContain("king", line, StringComparison.Ordinal);
         Assert.DoesNotContain("Hearth Haven", rig.Log.Text, StringComparison.Ordinal);   // the names it carries are not logged
     }
@@ -1068,8 +1075,10 @@ public sealed class IngestionPipelineTests : IDisposable
         Assert.Equal(2, gateway.Notifications.Count);   // the leave and the arrival, nothing re-sent
     }
 
-    [Fact]
-    public async Task A_stop_learned_from_the_database_never_notifies_when_a_later_live_fix_completes_it()
+    [Theory]
+    [InlineData(200)] // Accepted later fix does not change the stop's provenance.
+    [InlineData(180)] // Rejected duplicate has the exact same timestamp as the replayed stop.
+    public async Task A_stop_learned_from_the_database_never_notifies_after_a_live_update(int fixSeconds)
     {
         var gateway = new FakeHaGateway();
         var rig = NewRig(gateway: gateway);
@@ -1081,11 +1090,10 @@ public sealed class IngestionPipelineTests : IDisposable
         rig.Time.Advance(TimeSpan.FromSeconds(190));
         await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays it: the stop is 10 s old, not announced yet
 
-        // A live fix at t+200 (before the stop turns 45 s old), then the tick at t+226 announces the stop. The stop's
-        // own instant was learned from the database, so the newer live fix does not make it notify (the old
-        // newest-live-fix-vs-stop-time comparison would have sent it).
+        // The live update comes in before the stop turns 45 s old. Even a duplicate with the stop's own
+        // timestamp cannot make the replayed stop live when the tick announces it at t+226.
         rig.Time.Advance(TimeSpan.FromSeconds(10));
-        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(200), HomeLat, HomeLon, speedMph: 0));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(fixSeconds), HomeLat, HomeLon, speedMph: 0));
         rig.Time.Advance(TimeSpan.FromSeconds(26));
         rig.Pipeline.Tick();
 
