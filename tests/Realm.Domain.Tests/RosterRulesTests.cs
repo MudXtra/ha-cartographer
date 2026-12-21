@@ -190,6 +190,20 @@ public class RosterRulesTests
         Assert.Equal(expected, RosterRules.NotificationIdOf(entityId));
     }
 
+    [Fact]
+    public void The_arrival_notification_id_names_the_member_and_the_stop()
+    {
+        var stop = new DateTimeOffset(2026, 9, 29, 13, 0, 0, TimeSpan.Zero);
+        Assert.Equal($"ha_cartographer_arrival_alden_{stop.ToUnixTimeSeconds()}", RosterRules.ArrivalNotificationIdOf("alden", stop));
+    }
+
+    [Fact]
+    public void The_leave_notification_id_names_the_member_and_the_trip_start()
+    {
+        var start = new DateTimeOffset(2026, 9, 29, 13, 0, 0, TimeSpan.Zero);
+        Assert.Equal($"ha_cartographer_leave_alden_{start.ToUnixTimeSeconds()}", RosterRules.LeaveNotificationIdOf("alden", start));
+    }
+
     [Theory]
     [InlineData("person.alden", "alden")]
     [InlineData("device_tracker.pixel_8", "tracker_pixel_8")]

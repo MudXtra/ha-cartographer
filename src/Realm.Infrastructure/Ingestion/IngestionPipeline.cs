@@ -28,6 +28,13 @@ namespace Realm.Infrastructure.Ingestion;
 /// times of the last 24 hours and a replay of the last 30 minutes through its detector.
 /// </para>
 /// <para>
+/// Arrivals and departures the detectors announce (02 section 5.3) become persistent notifications here, after the snapshot is published and never inside the
+/// lock: <c>persistent_notification/create</c> through the gateway, one per arrival ("<see cref="ArrivalTitle"/>") and one per departure
+/// ("<see cref="LeaveTitle"/>"), never in Demo, never for an event whose own instant was learned from a snapshot echo or a hydration replay (the member's
+/// live-fed fix times are the provenance), and never a second time for an event already notified (a retraction cannot make a dismissed notice reappear).
+/// A failed send is logged by error type alone — the member id the notification carries is sensitive and is never logged.
+/// </para>
+/// <para>
 /// All state is guarded by one lock, held for a few microseconds per item and never across I/O; <see cref="ProcessAsync"/> is what the consumer loop calls and
 /// what tests call directly.
 /// </para>
@@ -36,6 +43,8 @@ public sealed class IngestionPipeline : BackgroundService
 {
     private const int QueueCapacity = 4096;
     private const string ZonePrefix = "zone.";
+    private const string ArrivalTitle = "HA Cartographer: Arrival";
+    private const string LeaveTitle = "HA Cartographer: Left";
 
     private static readonly TimeSpan FixHistory = TimeSpan.FromHours(24);
     private static readonly TimeSpan CensoredRunMaxAge = TimeSpan.FromDays(7);
@@ -56,6 +65,7 @@ public sealed class IngestionPipeline : BackgroundService
     private readonly RealmStateHydrator _hydrator;
     private readonly Func<HaConnectionStatus>? _liveStatus;
     private readonly ServiceCounters? _counters;
+    private readonly IHaGateway? _gateway;
     private readonly Channel<IngestItem> _channel = Channel.CreateBounded<IngestItem>(new BoundedChannelOptions(QueueCapacity)
     {
         FullMode = BoundedChannelFullMode.Wait,
@@ -69,6 +79,7 @@ public sealed class IngestionPipeline : BackgroundService
     private readonly Dictionary<string, VehicleRuntime> _vehicleOwners = new(StringComparer.Ordinal);
     private readonly List<Action<IRealmWriter>> _writes = [];
     private readonly List<(string MemberId, DetectedTrip Trip)> _closed = [];
+    private readonly List<(string Id, string Title, string Message)> _pendingNotifications = [];
 
     private Dictionary<string, MemberRuntime> _members = new(StringComparer.Ordinal);
     private Dictionary<string, VehicleRuntime> _vehicles = new(StringComparer.Ordinal);
@@ -103,6 +114,10 @@ public sealed class IngestionPipeline : BackgroundService
     /// on its own, in a test) leaves the entry to <see cref="ApplyConnectionStatus"/>. The service provider fills it in with the registered connection.
     /// </param>
     /// <param name="counters">Where items, skipped items and the queue depth are counted for <c>diagnostics.json</c>; null counts nothing.</param>
+    /// <param name="gateway">
+    /// The gateway arrival notifications go through (<c>persistent_notification/create</c>). Null (the pipeline on its own, in a test) sends nothing;
+    /// Demo never notifies whatever the gateway is.
+    /// </param>
     public IngestionPipeline(
         RealmOptions options,
         RealmState state,
@@ -113,7 +128,8 @@ public sealed class IngestionPipeline : BackgroundService
         ILogger<IngestionPipeline> logger,
         RealmStateHydrator? hydrator = null,
         HaWebSocketConnection? connection = null,
-        ServiceCounters? counters = null)
+        ServiceCounters? counters = null,
+        IHaGateway? gateway = null)
     {
         _options = options;
         _state = state;
@@ -127,6 +143,7 @@ public sealed class IngestionPipeline : BackgroundService
         _detection = new DetectionSettings(options);
         _liveStatus = connection is null ? null : () => connection.Status;
         _counters = counters;
+        _gateway = gateway;
 
         // Until the websocket says otherwise Home Assistant is being reached for the first time: Reconnecting for 15 s, then Unavailable.
         _connection = new HaConnectionStatus(HaConnectionState.Connecting, time.GetUtcNow(), null, 0, null);
@@ -212,6 +229,7 @@ public sealed class IngestionPipeline : BackgroundService
     {
         Publication publication;
         List<(string MemberId, DetectedTrip Trip)> closed;
+        List<(string Id, string Title, string Message)> notifications;
         lock (_gate)
         {
             var now = _time.GetUtcNow();
@@ -219,7 +237,9 @@ public sealed class IngestionPipeline : BackgroundService
             {
                 if (member.Detector is { } detector)
                 {
-                    CollectClosed(member, detector.Tick(now));
+                    var step = detector.Tick(now);
+                    CollectClosed(member, step);
+                    CollectAlerts(member, step);
                 }
 
                 PruneAndMeasureHeartbeat(member, now);
@@ -228,10 +248,15 @@ public sealed class IngestionPipeline : BackgroundService
             _dirty = true;
             publication = PublishLocked(now);
             closed = TakeClosed();
+
+            // Taken under the same lock that collected them: a take outside it could race another take (from a
+            // concurrent ProcessAsync or Tick) and lose or double-send the notifications it read.
+            notifications = TakeNotifications();
         }
 
         Announce(publication);
         RaiseClosed(closed);
+        NotifyArrivals(notifications);
     }
 
     /// <summary>
@@ -255,6 +280,7 @@ public sealed class IngestionPipeline : BackgroundService
         Publication publication;
         Action<IRealmWriter>[] writes;
         List<(string MemberId, DetectedTrip Trip)> closed;
+        List<(string Id, string Title, string Message)> notifications;
         lock (_gate)
         {
             var now = _time.GetUtcNow();
@@ -284,6 +310,7 @@ public sealed class IngestionPipeline : BackgroundService
             writes = [.. _writes];
             _writes.Clear();
             closed = TakeClosed();
+            notifications = TakeNotifications();
         }
 
         Interlocked.Increment(ref _processed);
@@ -292,6 +319,7 @@ public sealed class IngestionPipeline : BackgroundService
         // Published and announced above; only now do the rows go to the writer (03 section 2.8 step 3 before 4).
         Announce(publication);
         RaiseClosed(closed);
+        NotifyArrivals(notifications);
         Persist(writes);
     }
 
@@ -484,7 +512,13 @@ public sealed class IngestionPipeline : BackgroundService
                     runtime.FixTimes[FixSource.Life360] = [.. data.Life360Times];
                     runtime.FixTimes[FixSource.Companion] = [.. data.CompanionTimes];
                     PruneAndMeasureHeartbeat(runtime, now);
-                    CollectClosed(runtime, runtime.Detector!.Replay(data.ReplayFixes, now));
+                    var step = runtime.Detector!.Replay(data.ReplayFixes, now);
+                    CollectClosed(runtime, step);
+
+                    // The replay announces the arrivals and departures of the stops and trips it replays; the
+                    // live-provenance check in CollectAlerts refuses to notify for them (the add-on watched none of
+                    // them happen) and the detector never announces those stops again.
+                    CollectAlerts(runtime, step);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -618,9 +652,17 @@ public sealed class IngestionPipeline : BackgroundService
             {
                 var memberId = member.Plan.Id;
                 _writes.Add(writer => writer.EnqueueFix(memberId, decision.Fix, decision.InTrack, decision.Reason));
+
+                // A snapshot is an echo, and a rejected fix is not part of the track. Neither can establish live
+                // provenance for a stop or trip start, even if it shares the timestamp of a replayed fix.
+                if (!first && decision.InTrack)
+                {
+                    member.NoteLiveFix(decision.Fix.Ts);
+                }
             }
 
             CollectClosed(member, step);
+            CollectAlerts(member, step);
         }
 
         _dirty = true;
@@ -757,6 +799,94 @@ public sealed class IngestionPipeline : BackgroundService
         var closed = _closed.ToList();
         _closed.Clear();
         return closed;
+    }
+
+    // The notifications the arrivals and departures of one step earned, built under the lock and sent after it is
+    // released. Demo never notifies and a pipeline without a gateway has nothing to notify through. An event is
+    // notified only when the fix it happened at was fed to the detector by a live state change: for an arrival that
+    // fix is the stop itself; for a departure it is the fix whose processing started the trip (TriggerUtc), because
+    // the back-dated StartUtc only identifies where the drive began — it can be a snapshot or replay anchor even
+    // when the drive itself starts live, and gating on it would silently suppress a real live departure from a
+    // named place. An event learned from a snapshot echo or a hydration replay is history, not an event
+    // the add-on saw happen, and a later live fix never makes an older historical stop notify. An event already
+    // notified is never notified again, even when a later retraction takes the announcement back (the notification
+    // id is the event's identity, and a dismissed notice must not reappear). An event whose place has no name (a
+    // zone that vanished between the fix and this step) is skipped, not guessed at.
+    private void CollectAlerts(MemberRuntime member, TripStep step)
+    {
+        if (_gateway is null || _options.DemoMode)
+        {
+            return;
+        }
+
+        foreach (var arrival in step.Arrivals)
+        {
+            if (!member.LiveFedFixUtc.Contains(arrival.StopUtc))
+            {
+                continue;
+            }
+
+            if (step.Retracted.Any(f => f.Ts == arrival.StopUtc))
+            {
+                continue;
+            }
+
+            if (member.WasArrivalNotified(arrival.StopUtc))
+            {
+                continue;
+            }
+
+            if (PlaceNameOf(arrival.PlaceId) is not { } place)
+            {
+                continue;
+            }
+
+            member.NoteArrivalNotified(arrival.StopUtc);
+            _pendingNotifications.Add((
+                RosterRules.ArrivalNotificationIdOf(member.Plan.Id, arrival.StopUtc),
+                ArrivalTitle,
+                $"{member.Plan.DisplayName} arrived at {place}."));
+        }
+
+        foreach (var departure in step.Departures)
+        {
+            if (!member.LiveFedFixUtc.Contains(departure.TriggerUtc))
+            {
+                continue;
+            }
+
+            if (step.Retracted.Any(f => f.Ts == departure.StartUtc))
+            {
+                continue;
+            }
+
+            if (member.WasDepartureNotified(departure.StartUtc))
+            {
+                continue;
+            }
+
+            if (PlaceNameOf(departure.PlaceId) is not { } place)
+            {
+                continue;
+            }
+
+            member.NoteDepartureNotified(departure.StartUtc);
+            _pendingNotifications.Add((
+                RosterRules.LeaveNotificationIdOf(member.Plan.Id, departure.StartUtc),
+                LeaveTitle,
+                $"{member.Plan.DisplayName} left {place}."));
+        }
+    }
+
+    private string? PlaceNameOf(string placeId) =>
+        _places.FirstOrDefault(p => p.Zone.Id == placeId)?.DisplayName
+        ?? (_zones.TryGetValue(placeId, out var zone) ? zone.Name.Trim() : null);
+
+    private List<(string Id, string Title, string Message)> TakeNotifications()
+    {
+        var pending = _pendingNotifications.ToList();
+        _pendingNotifications.Clear();
+        return pending;
     }
 
     private void PruneAndMeasureHeartbeat(MemberRuntime member, DateTimeOffset now)
@@ -958,6 +1088,35 @@ public sealed class IngestionPipeline : BackgroundService
                     _logger.LogError(ex, "A row could not be queued for the database");
                 }
             }
+        }
+    }
+
+    // Sends the taken notifications through the gateway (persistent_notification/create). The calls are not awaited:
+    // a notification must never delay the stream. The notification id carries the member id, which is sensitive, so
+    // a failure is logged by error type alone — never by id, name or position.
+    private void NotifyArrivals(IReadOnlyList<(string Id, string Title, string Message)> notifications)
+    {
+        if (notifications.Count == 0 || _gateway is not { } gateway)
+        {
+            return;
+        }
+
+        foreach (var (id, title, message) in notifications)
+        {
+            _ = NotifyArrivalAsync(gateway, id, title, message);
+        }
+    }
+
+    private async Task NotifyArrivalAsync(IHaGateway gateway, string id, string title, string message)
+    {
+        try
+        {
+            await gateway.NotifyAsync(id, title, message, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            // The caller never cancels this request; a canceled task is also a failed delivery (e.g. a final timeout).
+            _logger.LogWarning("A persistent notification could not be created ({ErrorType})", error.GetType().Name);
         }
     }
 

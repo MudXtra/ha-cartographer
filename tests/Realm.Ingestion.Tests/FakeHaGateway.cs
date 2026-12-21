@@ -65,6 +65,9 @@ internal sealed class FakeHaGateway : IHaGateway
     /// <summary>When set, <see cref="NotifyAsync"/> throws it (the notification could not be created).</summary>
     public Exception? NotifyFailure { get; set; }
 
+    /// <summary>When set, returns this notification task instead of recording a successful send.</summary>
+    public Task? NotifyResult { get; set; }
+
     /// <summary>Every notification that was created, in order (a failed one is not in the list).</summary>
     public IReadOnlyList<Notification> Notifications
     {
@@ -150,6 +153,11 @@ internal sealed class FakeHaGateway : IHaGateway
 
     public Task NotifyAsync(string notificationId, string title, string message, CancellationToken cancellationToken)
     {
+        if (NotifyResult is { } result)
+        {
+            return result;
+        }
+
         if (NotifyFailure is { } failure)
         {
             return Task.FromException(failure);

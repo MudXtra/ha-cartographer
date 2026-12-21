@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5
+
+### Added
+
+- **Zone notices.** Home Assistant shows a persistent notification when the add-on sees someone arrive and stop at a named zone,
+  or start a drive from one. Each arrival or departure gets one notice. Restored history, startup snapshots and Demo mode do not
+  send notices. Look in Home Assistant’s notification list, not on the map.
+
 ## 0.3.4
 
 ### Added

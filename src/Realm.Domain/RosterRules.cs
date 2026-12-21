@@ -52,6 +52,20 @@ public static class RosterRules
     public static string NotificationIdOf(string entityId) => "ha_cartographer_" + entityId;
 
     /// <summary>
+    /// The persistent notification id of one arrival: <c>ha_cartographer_arrival_&lt;member_id&gt;_&lt;stop time, unix seconds&gt;</c>. The stop's time is the
+    /// arrival's identity, so different arrivals never overwrite each other and a retry of the same one replaces its own notification instead of duplicating it.
+    /// </summary>
+    public static string ArrivalNotificationIdOf(string memberId, DateTimeOffset stopUtc) =>
+        $"ha_cartographer_arrival_{memberId}_{stopUtc.ToUnixTimeSeconds()}";
+
+    /// <summary>
+    /// The persistent notification id of one departure: <c>ha_cartographer_leave_&lt;member_id&gt;_&lt;trip start, unix seconds&gt;</c>. The trip's start is the
+    /// departure's identity, so one drive is announced once and a retry of the same one replaces its own notification instead of duplicating it.
+    /// </summary>
+    public static string LeaveNotificationIdOf(string memberId, DateTimeOffset startUtc) =>
+        $"ha_cartographer_leave_{memberId}_{startUtc.ToUnixTimeSeconds()}";
+
+    /// <summary>
     /// One discovery pass. The first start (an empty roster) puts every person, and every tracker named in <paramref name="recentTrackers"/> (it had a position
     /// in the last <see cref="FirstStartWindow"/>), into People, files the other trackers under Not tracked, and asks for one summary notification. Later, an
     /// entity that is not in the roster joins People with a notification of its own. An entry in People or Vehicles that is unavailable or gone from Home

@@ -887,13 +887,346 @@ public sealed class IngestionPipelineTests : IDisposable
         Assert.DoesNotContain("84.00789", rig.Log.Text, StringComparison.Ordinal);
     }
 
+    // ---- arrival notifications ---------------------------------------------------------------------------------
+
+    // A drive from 2.2 km north down to Hearth Haven: two fast fixes start it, the trip stops inside the zone at t+180.
+    private static readonly (double Lat, double Lon, double SpeedMph)[] DrivePath =
+    [
+        (HomeLat + 0.02, HomeLon, 0),
+        (HomeLat + 0.0161, HomeLon, 30),
+        (HomeLat + 0.0122, HomeLon, 30),
+        (HomeLat + 0.0083, HomeLon, 30),
+        (HomeLat + 0.0044, HomeLon, 30),
+        (HomeLat + 0.0006, HomeLon, 30),
+        (HomeLat, HomeLon, 0),
+    ];
+
+    // Feeds the drive the way the websocket delivers it: the clock moves to each fix's own time before its state
+    // arrives (a fix newer than the clock would be clamped to it, collapsing the whole drive into one instant).
+    private static async Task FeedDriveAsync(Rig rig)
+    {
+        for (var i = 0; i < DrivePath.Length; i++)
+        {
+            if (i > 0)
+            {
+                rig.Time.Advance(TimeSpan.FromSeconds(30));
+            }
+
+            await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30 * i), DrivePath[i].Lat, DrivePath[i].Lon, speedMph: DrivePath[i].SpeedMph));
+        }
+    }
+
+    [Fact]
+    public async Task An_arrival_sends_one_notification_and_never_a_second_while_the_member_stays()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);   // the clock now stands at the stop's own instant, t+180
+
+        Assert.Empty(gateway.Notifications);   // the shortcut waits for the stop to be 45 s old
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        // The only call Home Assistant ever gets is persistent_notification/create, with the arrival's stable identity.
+        var notification = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", notification.Id);
+        Assert.Equal("HA Cartographer: Arrival", notification.Title);
+        Assert.Equal("King arrived at Hearth Haven.", notification.Message);
+        Assert.Equal(0, gateway.ConfigCalls);
+
+        // Staying put: neither a later tick nor a later fix repeats the notice.
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(270), HomeLat, HomeLon, speedMph: 0));
+        Assert.Single(gateway.Notifications);
+    }
+
+    [Fact]
+    public async Task Demo_sends_no_arrival_notifications()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(new RealmOptions { DemoMode = true }, gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        Assert.Empty(gateway.Notifications);
+    }
+
+    [Fact]
+    public async Task A_replayed_trip_sends_no_arrival_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var fixes = DrivePath
+            .Select((p, i) => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(30 * i), p.Lat, p.Lon))
+            .ToList();
+        fixes.Add(new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(240), HomeLat, HomeLon));
+        rig.Queries.Fixes.AddRange(fixes);   // the whole drive ended at home before this process started
+
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays it
+
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        rig.Pipeline.Tick();
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(300), HomeLat, HomeLon, speedMph: 0));
+
+        Assert.Empty(gateway.Notifications);   // an arrival learned from stored fixes is history, not an event
+    }
+
+    [Theory]
+    [InlineData(false, nameof(IOException))]
+    [InlineData(true, nameof(TaskCanceledException))]
+    public async Task An_arrival_notification_that_fails_does_not_break_ingestion_and_is_logged_without_names_or_positions(bool canceled, string errorType)
+    {
+        var gateway = new FakeHaGateway
+        {
+            NotifyResult = canceled
+                ? Task.FromCanceled(new CancellationToken(canceled: true))
+                : Task.FromException(new IOException("Home Assistant refused")),
+        };
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);
+        var versionBefore = rig.State.Version;
+
+        rig.Time.Advance(TimeSpan.FromSeconds(45));
+        rig.Pipeline.Tick();
+
+        Assert.True(rig.State.Version > versionBefore);   // the snapshot still published
+        Assert.NotEmpty(rig.Writer.Fixes);                 // and the fixes still queued
+
+        // The notification id carries the member id, which is sensitive: the failure names the error type alone.
+        var line = Assert.Single(rig.Log.Messages(LogLevel.Warning));
+        Assert.Equal($"A persistent notification could not be created ({errorType})", line);
+        Assert.DoesNotContain("king", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Hearth Haven", rig.Log.Text, StringComparison.Ordinal);   // the names it carries are not logged
+    }
+
+    [Fact]
+    public async Task Demo_sends_no_leave_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(new RealmOptions { DemoMode = true }, gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start, HomeLat, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30), HomeLat + 1_000 / MetresPerDegree, HomeLon, speedMph: 30));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(60), HomeLat + 2_000 / MetresPerDegree, HomeLon, speedMph: 30));   // a drive starts at home
+
+        Assert.Empty(gateway.Notifications);   // Demo never notifies, for leaving or for arriving
+    }
+
+    // A drive from home to Cobblestone Court (t+90), one more fix 10 m on (t+120), then a spike fix 2 km further
+    // (t+150) that proves the stop fix was an outlier, and a fix at the new spot (t+180) that makes the stop
+    // standing again. The zones name every stop the path makes, so every alert the detector announces is sendable.
+    private static readonly (double NorthM, double SpeedMph)[] StopAndSpikePath =
+    [
+        (0, 0), (1_000, 30), (2_000, 30), (2_000, 0), (2_010, 0), (4_000, 0), (4_000, 0),
+    ];
+
+    [Fact]
+    public async Task A_leave_and_an_arrival_are_their_own_notifications_and_a_retracted_stop_never_sends_its_arrival_twice()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var work = new RawPlace("work", "Cobblestone Court", HomeLat + 2_000 / MetresPerDegree, HomeLon, 100, false);
+        var mid = new RawPlace("mid", "Rowan Yard", HomeLat + 4_000 / MetresPerDegree, HomeLon, 100, false);
+        await rig.DiscoverWithAsync([Home, work, mid], null, Plans.Member("king", life360: Plans.KingTracker));
+
+        // The drive off from home (fixes at t+0 to t+120): leaving home is announced once, with its own title and id.
+        for (var i = 0; i < 5; i++)
+        {
+            if (i > 0)
+            {
+                rig.Time.Advance(TimeSpan.FromSeconds(30));
+            }
+
+            await rig.FeedAsync(Life360(
+                Plans.KingTracker, Start.AddSeconds(30 * i), HomeLat + StopAndSpikePath[i].NorthM / MetresPerDegree, HomeLon,
+                speedMph: StopAndSpikePath[i].SpeedMph));
+        }
+
+        var leave = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_leave_king_{Start.ToUnixTimeSeconds()}", leave.Id);
+        Assert.Equal("HA Cartographer: Left", leave.Title);
+        Assert.Equal("King left Hearth Haven.", leave.Message);
+
+        // The stop at Cobblestone Court turns 45 s old (t+135): the arrival is announced and sent, with its own title and id.
+        rig.Time.Advance(TimeSpan.FromSeconds(15));
+        rig.Pipeline.Tick();
+        var arrival = Assert.Single(gateway.Notifications, n => n.Title == "HA Cartographer: Arrival");
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(90).ToUnixTimeSeconds()}", arrival.Id);
+        Assert.Equal("King arrived at Cobblestone Court.", arrival.Message);
+
+        // The spike fix (t+150) retracts the stop fix and the detector takes the announcement back; the fix at the
+        // new spot (t+180) makes the same stop standing again and the stop is announced once more. The arrival was
+        // already delivered: its id is the arrival's identity, so it is not sent a second time (a dismissed notice
+        // must not reappear), whatever the detector's own memory does with the retraction.
+        rig.Time.Advance(TimeSpan.FromSeconds(15));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(150), HomeLat + 4_000 / MetresPerDegree, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(180), HomeLat + 4_000 / MetresPerDegree, HomeLon, speedMph: 0));
+
+        Assert.Equal(2, gateway.Notifications.Count);   // the leave and the arrival, nothing re-sent
+    }
+
+    [Theory]
+    [InlineData(200)] // Accepted later fix does not change the stop's provenance.
+    [InlineData(180)] // Rejected duplicate has the exact same timestamp as the replayed stop.
+    public async Task A_stop_learned_from_the_database_never_notifies_after_a_live_update(int fixSeconds)
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        var fixes = DrivePath
+            .Select((p, i) => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(30 * i), p.Lat, p.Lon, SpeedMps: p.SpeedMph * FixParser.MphToMps))
+            .ToList();
+        rig.Queries.Fixes.AddRange(fixes);   // the drive ended at home at t+180; the add-on starts 10 s later and watched none of it happen
+
+        rig.Time.Advance(TimeSpan.FromSeconds(190));
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays it: the stop is 10 s old, not announced yet
+
+        // The live update comes in before the stop turns 45 s old. Even a duplicate with the stop's own
+        // timestamp cannot make the replayed stop live when the tick announces it at t+226.
+        rig.Time.Advance(TimeSpan.FromSeconds(10));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(fixSeconds), HomeLat, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(26));
+        rig.Pipeline.Tick();
+
+        Assert.Empty(gateway.Notifications);   // provenance is the stop's own fix, not any later live fix
+    }
+
+    // A live drive off a home the add-on only knows from a snapshot echo: the anchor fix at home is the snapshot's
+    // restored state (never live-fed), while the fast fix that completes the start is live. The departure's identity
+    // is the back-dated start (the echoed fix); its provenance is the trigger. Gating on the start's own instant
+    // would silently suppress this real live departure from a named place.
+    [Fact]
+    public async Task A_live_move_off_a_snapshotted_home_sends_exactly_one_leave()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await rig.Pipeline.ProcessAsync(new FeedItem(new HaSnapshot([Life360(Plans.KingTracker, Start, HomeLat, HomeLon, speedMph: 0)], Start)), CancellationToken.None);
+
+        Assert.Empty(gateway.Notifications);   // standing at home starts nothing, and the echo records no provenance
+
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30), HomeLat + 1_000 / MetresPerDegree, HomeLon, speedMph: 30));   // one live fast fix: not yet a start
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(60), HomeLat + 2_000 / MetresPerDegree, HomeLon, speedMph: 30));   // this live fix completes the start
+
+        var leave = Assert.Single(gateway.Notifications);   // exactly one leave: the drive was watched from its trigger on
+        Assert.Equal($"ha_cartographer_leave_king_{Start.ToUnixTimeSeconds()}", leave.Id);   // the identity stays the back-dated start
+        Assert.Equal("HA Cartographer: Left", leave.Title);
+        Assert.Equal("King left Hearth Haven.", leave.Message);
+    }
+
+    // The same provenance rule with a hydration replay as the anchor: the phone's stored idle fixes at home are
+    // replayed at start-up (history), and the drive itself is watched live from its first fast fix.
+    [Fact]
+    public async Task A_live_move_off_a_replayed_home_sends_exactly_one_leave()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        rig.Queries.Fixes.AddRange(Enumerable.Range(0, 10)
+            .Select(i => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(60 * i), HomeLat, HomeLon, SpeedMps: 0)));   // the phone stood at home for the hour before this process started
+        rig.Time.Advance(TimeSpan.FromSeconds(600));
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the hydration replays the idle fixes: no trip, nothing to notify
+
+        Assert.Empty(gateway.Notifications);
+
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(630), HomeLat + 1_000 / MetresPerDegree, HomeLon, speedMph: 30));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(660), HomeLat + 2_000 / MetresPerDegree, HomeLon, speedMph: 30));   // the live fix that completes the start
+
+        var leave = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_leave_king_{Start.AddSeconds(540).ToUnixTimeSeconds()}", leave.Id);   // the back-dated start is the last replayed fix; the trigger is live
+        Assert.Equal("HA Cartographer: Left", leave.Title);
+        Assert.Equal("King left Hearth Haven.", leave.Message);
+    }
+
+    // The add-on watched the phone leave home (a live idle fix, then the first live fast fix — one fast fix is not
+    // yet a start), but a reconnect snapshot echoes the second fast fix and the echo is what completes the start.
+    // The start's identity was fed live, yet the trigger was an echo: a snapshot-triggered start is history, not an
+    // event, and must not notify (gating on the start's instant alone would have sent it).
+    [Fact]
+    public async Task A_trip_started_by_a_snapshot_echo_sends_no_leave_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start, HomeLat, HomeLon, speedMph: 0));
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.FeedAsync(Life360(Plans.KingTracker, Start.AddSeconds(30), HomeLat + 1_000 / MetresPerDegree, HomeLon, speedMph: 30));
+
+        Assert.Empty(gateway.Notifications);   // one live fast fix away from home: no trip yet, nothing to notify
+
+        rig.Time.Advance(TimeSpan.FromSeconds(30));
+        await rig.Pipeline.ProcessAsync(new FeedItem(new HaSnapshot([Life360(Plans.KingTracker, Start.AddSeconds(60), HomeLat + 2_000 / MetresPerDegree, HomeLon, speedMph: 30)], Start.AddSeconds(60))), CancellationToken.None);
+
+        Assert.Empty(gateway.Notifications);   // the trip starts, but the fix that completed the start is an echo, not a watched fix
+    }
+
+    // The whole drive is stored (idle at home, then the fast fixes) and the hydration replay itself starts the trip:
+    // the trigger fix is a replayed one, so the departure is history, not an event (the pipeline never notifies for
+    // what the add-on did not watch, whatever the replay announces).
+    [Fact]
+    public async Task A_trip_started_by_a_replay_sends_no_leave_notification()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        rig.Queries.Fixes.AddRange(Enumerable.Range(0, 9)
+            .Select(i => new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(60 * i), HomeLat, HomeLon, SpeedMps: 0)));   // idle at home: t+0 to t+480
+        rig.Queries.Fixes.AddRange(
+        [
+            new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(546), HomeLat + 24 / MetresPerDegree, HomeLon, SpeedMps: 8),
+            new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(552), HomeLat + 84 / MetresPerDegree, HomeLon, SpeedMps: 12),
+            new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(558), HomeLat + 168 / MetresPerDegree, HomeLon, SpeedMps: 16),
+            new RawFix(Plans.KingTracker, FixSource.Life360, Start.AddSeconds(564), HomeLat + 276 / MetresPerDegree, HomeLon, SpeedMps: 20),
+        ]);
+        rig.Time.Advance(TimeSpan.FromSeconds(570));
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));   // the replay starts the trip from the second fast fix
+
+        Assert.Empty(gateway.Notifications);   // a replayed trip start never notifies, whatever the detector announces
+    }
+
+    [Fact]
+    public async Task Concurrent_ticks_take_a_pending_notification_exactly_once()
+    {
+        var gateway = new FakeHaGateway();
+        var rig = NewRig(gateway: gateway);
+        await rig.DiscoverWithAsync([Home], null, Plans.Member("king", life360: Plans.KingTracker));
+        await FeedDriveAsync(rig);                       // the drive ends at home at t+180
+        rig.Time.Advance(TimeSpan.FromSeconds(45));      // the arrival is due: a tick now collects and sends it
+
+        var go = new ManualResetEventSlim(false);
+        var ticks = new[]
+        {
+            Task.Run(() => { go.Wait(); rig.Pipeline.Tick(); }),
+            Task.Run(() => { go.Wait(); rig.Pipeline.Tick(); }),
+        };
+        go.Set();
+        await Task.WhenAll(ticks);
+
+        // Both ticks ran against the same pipeline. The notifications are taken under the same lock that collected
+        // them, so exactly one tick can take (and send) what the first collection produced; a take outside the lock
+        // could read the same pending list twice and send the same notification twice.
+        var notification = Assert.Single(gateway.Notifications);
+        Assert.Equal($"ha_cartographer_arrival_king_{Start.AddSeconds(180).ToUnixTimeSeconds()}", notification.Id);
+    }
+
     // ---- rig and builders -----------------------------------------------------------------------------------------
 
     private static ConnectionState HomeAssistantState(Rig rig) => rig.State.Current.Connections.Single(c => c.Name == ConnectionNames.HomeAssistant).State;
 
     private static ConnectionState Life360State(Rig rig) => rig.State.Current.Connections.Single(c => c.Name == ConnectionNames.Life360Trackers).State;
 
-    private Rig NewRig(RealmOptions? options = null)
+    private Rig NewRig(RealmOptions? options = null, FakeHaGateway? gateway = null)
     {
         options ??= OptionsBinding.Defaults;
         var time = new ManualTimeProvider(Start);
@@ -903,10 +1236,10 @@ public sealed class IngestionPipelineTests : IDisposable
         var queries = new FakeQueries();
         var log = new RecordingLogger<IngestionPipeline>();
         var hydrator = new RealmStateHydrator(queries);
-        var pipeline = new IngestionPipeline(options, state, notifier, writer, queries, time, log, hydrator);
+        var pipeline = new IngestionPipeline(options, state, notifier, writer, queries, time, log, hydrator, null, null, gateway);
         _disposables.Add(pipeline);
         _disposables.Add(notifier);
-        return new Rig(pipeline, state, notifier, writer, queries, time, log, hydrator);
+        return new Rig(pipeline, state, notifier, writer, queries, time, log, hydrator, gateway);
     }
 
     private static StatsTrip StoredTrip(DateTimeOffset start, DateTimeOffset end) =>
@@ -957,7 +1290,8 @@ public sealed class IngestionPipelineTests : IDisposable
         FakeQueries Queries,
         ManualTimeProvider Time,
         RecordingLogger<IngestionPipeline> Log,
-        RealmStateHydrator Hydrator)
+        RealmStateHydrator Hydrator,
+        FakeHaGateway? Gateway = null)
     {
         public Task DiscoverAsync(params ResolvedMember[] members) => DiscoverWithAsync(null, null, members);
 

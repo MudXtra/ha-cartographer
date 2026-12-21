@@ -115,7 +115,9 @@ internal static class TripFixtures
             [.. steps.SelectMany(s => s.Decisions)],
             [.. steps.SelectMany(s => s.Retracted)],
             [.. steps.SelectMany(s => s.Closed)],
-            [.. steps.SelectMany(s => s.Discarded)]);
+            [.. steps.SelectMany(s => s.Discarded)],
+            [.. steps.SelectMany(s => s.Arrivals)],
+            [.. steps.SelectMany(s => s.Departures)]);
     }
 
     /// <summary>Everything a step decided, as text, so two runs can be compared in full (records hold lists, which compare by reference).</summary>
